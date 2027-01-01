@@ -1,4 +1,4 @@
-name: Kalashnikov KV 7.3 Pre-Boot
+name: Kalashnikov KV 7.4 Pre-Boot
 
 on:
   workflow_dispatch:
@@ -7,14 +7,10 @@ on:
         description: 'Milestone TS number (increment only on major breakthroughs)'
         required: true
         default: '1'
-      kernel_tag:
-        description: 'Target Linux 7.3 tag/branch from linux-stable'
-        required: true
-        default: 'v7.3.11'
       mt6768_branch:
         description: 'Source branch in mt6768-mainline/linux'
         required: true
-        default: '6.18'
+        default: 'cleanup'
       make_release:
         description: 'Publish GitHub pre-release after successful build'
         type: boolean
@@ -25,8 +21,8 @@ permissions:
   contents: write
 
 jobs:
-  build-kv73:
-    name: Build Kalashnikov KV 7.3 (arm64)
+  build-kv74:
+    name: Build Kalashnikov KV 7.4 (arm64)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
 
@@ -59,15 +55,15 @@ jobs:
 
           VER_NUM=$((MAX_V + 1))
           TAG_NAME="kalashnikov-ts${TS_NUM}-v${VER_NUM}"
-          REL_NAME="Kalashnikov KV 7.3 Pre-Boot TS ${TS_NUM} (v${VER_NUM})"
-          ART_NAME="kalashnikov-kv73-ts${TS_NUM}-v${VER_NUM}"
+          REL_NAME="Kalashnikov KV 7.4 Pre-Boot TS ${TS_NUM} (v${VER_NUM})"
+          ART_NAME="kalashnikov-kv74-ts${TS_NUM}-v${VER_NUM}"
 
           echo "TS_NUM=${TS_NUM}" >> "${GITHUB_ENV}"
           echo "VER_NUM=${VER_NUM}" >> "${GITHUB_ENV}"
           echo "TAG_NAME=${TAG_NAME}" >> "${GITHUB_ENV}"
           echo "REL_NAME=${REL_NAME}" >> "${GITHUB_ENV}"
           echo "ART_NAME=${ART_NAME}" >> "${GITHUB_ENV}"
-          echo "LOCALVER=-kalashnikov-kv73-ts${TS_NUM}-v${VER_NUM}" >> "${GITHUB_ENV}"
+          echo "LOCALVER=-kalashnikov-kv74-ts${TS_NUM}-v${VER_NUM}" >> "${GITHUB_ENV}"
 
           echo "Release Name : ${REL_NAME}"
           echo "Release Tag  : ${TAG_NAME}"
@@ -83,67 +79,45 @@ jobs:
             rsync tar unzip xz-utils zip zstd \
             clang lld llvm gcc-aarch64-linux-gnu
 
-      - name: Fetch Linux 7.3 LTS and mt6768-mainline (6.18)
+      - name: Clone mt6768-mainline/linux (cleanup / 7.4-rc7)
         env:
-          KERNEL_TAG: ${{ github.event.inputs.kernel_tag }}
           MT6768_BRANCH: ${{ github.event.inputs.mt6768_branch }}
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/work"
           cd "${RUNNER_TEMP}/work"
 
-          echo "Cloning Linux ${KERNEL_TAG}..."
-          git clone --depth=1 -b "${KERNEL_TAG}" \
-            https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git \
-            linux-7.3
-
           echo "Cloning mt6768-mainline/linux (${MT6768_BRANCH})..."
           git clone --depth=1 -b "${MT6768_BRANCH}" \
             https://github.com/mt6768-mainline/linux.git \
-            mt6768-6.18
+            mt6768-linux
 
-          echo "LINUX_DIR=${RUNNER_TEMP}/work/linux-7.3" >> "${GITHUB_ENV}"
-          echo "MT6768_DIR=${RUNNER_TEMP}/work/mt6768-6.18" >> "${GITHUB_ENV}"
+          echo "LINUX_DIR=${RUNNER_TEMP}/work/mt6768-linux" >> "${GITHUB_ENV}"
+          head -n 5 "${RUNNER_TEMP}/work/mt6768-linux/Makefile"
 
-      - name: Generate MT6768/x6831 diff inventory and stage DTS
+      - name: Generate MT6768/x6831 inventory
         run: |
           set -euo pipefail
           mkdir -p "${RUNNER_TEMP}/out"
           REPORT="${RUNNER_TEMP}/out/mt6768-inventory.txt"
 
           {
-            echo "=== Kalashnikov KV 7.3 Pre-Boot — MT6768 Inventory ==="
-            echo "Base Kernel : ${LINUX_DIR}"
-            echo "MT6768 Ref  : ${MT6768_DIR}"
+            echo "=== Kalashnikov KV 7.4 Pre-Boot — MT6768 Inventory ==="
+            echo "Source : mt6768-mainline/linux (${{ github.event.inputs.mt6768_branch }})"
             echo ""
-            echo "--- DTS files matching mt6768 / x6831 / infinix in mt6768-6.18 ---"
-            find "${MT6768_DIR}/arch/arm64/boot/dts/mediatek" -maxdepth 2 -type f \
-              \( -iname "*mt6768*" -o -iname "*x6831*" -o -iname "*infinix*" \) | sort || true
-            echo ""
-            echo "--- Existing mt6768 DTS files in Linux 7.3 ---"
+            echo "--- DTS files matching mt6768 / x6831 / infinix ---"
             find "${LINUX_DIR}/arch/arm64/boot/dts/mediatek" -maxdepth 2 -type f \
               \( -iname "*mt6768*" -o -iname "*x6831*" -o -iname "*infinix*" \) | sort || true
             echo ""
-            echo "--- Driver files matching mt6768 / 6768 in mt6768-6.18 ---"
-            find "${MT6768_DIR}/drivers" -type f -iname "*6768*" | sort || true
+            echo "--- Matching defconfigs in arch/arm64/configs ---"
+            find "${LINUX_DIR}/arch/arm64/configs" -maxdepth 2 -type f \
+              \( -iname "*mt6768*" -o -iname "*x6831*" -o -iname "*infinix*" \) | sort || true
+            echo ""
+            echo "--- Driver files matching mt6768 / 6768 ---"
+            find "${LINUX_DIR}/drivers" -type f -iname "*6768*" | sort || true
           } > "${REPORT}"
 
           cat "${REPORT}"
-
-          # Stage mt6768/x6831 DTS files that do not yet exist in Linux 7.3
-          mkdir -p "${RUNNER_TEMP}/out/staged-dts"
-          while IFS= read -r f; do
-            REL="${f#${MT6768_DIR}/}"
-            if [[ ! -f "${LINUX_DIR}/${REL}" ]]; then
-              mkdir -p "$(dirname "${LINUX_DIR}/${REL}")"
-              cp -v "${f}" "${LINUX_DIR}/${REL}"
-              echo "${REL}" >> "${RUNNER_TEMP}/out/staged-dts-list.txt"
-            fi
-          done < <(find "${MT6768_DIR}/arch/arm64/boot/dts/mediatek" -maxdepth 2 -type f \
-            \( -iname "*mt6768*" -o -iname "*x6831*" -o -iname "*infinix*" \) | sort)
-
-          echo "Checking local staged DTS list:"
-          cat "${RUNNER_TEMP}/out/staged-dts-list.txt" 2>/dev/null || echo "(none newly copied)"
 
       - name: Configure kernel (arm64 minimal pre-boot)
         run: |
@@ -151,7 +125,7 @@ jobs:
           cd "${LINUX_DIR}"
           make O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 defconfig
 
-          # Apply Kalashnikov KV 7.3 minimal pre-boot & size options
+          # Apply Kalashnikov KV 7.4 minimal pre-boot & size options
           ./scripts/config --file "${RUNNER_TEMP}/build/.config" \
             --set-str CONFIG_LOCALVERSION "${LOCALVER}" \
             --disable CONFIG_LOCALVERSION_AUTO \
@@ -176,7 +150,7 @@ jobs:
 
           make O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
 
-      - name: Build Image.gz and probe MT6768 DTBs
+      - name: Build Image.gz and MT6768 DTBs
         run: |
           set -euo pipefail
           cd "${LINUX_DIR}"
@@ -194,7 +168,7 @@ jobs:
             echo "::warning::Image.gz exceeds 12 MiB (${IMAGE_SIZE} bytes) — check boot_a 32 MiB total budget."
           fi
 
-          # Probe MT6768 / x6831 DTS compilation without aborting Image.gz artifact upload
+          # Compile MT6768 / x6831 / infinix DTBs and record results
           DTB_LOG="${RUNNER_TEMP}/out/dtb-probe.log"
           : > "${DTB_LOG}"
           mkdir -p "${RUNNER_TEMP}/out/dtbs"
@@ -203,6 +177,7 @@ jobs:
           DTS_TARGETS=(
             arch/arm64/boot/dts/mediatek/mt6768*.dts
             arch/arm64/boot/dts/mediatek/*x6831*.dts
+            arch/arm64/boot/dts/mediatek/*infinix*.dts
           )
           for dts in "${DTS_TARGETS[@]}"; do
             dtb_rel="${dts#arch/arm64/boot/dts/}"
@@ -212,7 +187,7 @@ jobs:
               echo "OK: ${dtb_rel}" | tee -a "${DTB_LOG}"
               cp "${RUNNER_TEMP}/build/arch/arm64/boot/dts/${dtb_rel}" "${RUNNER_TEMP}/out/dtbs/"
             else
-              echo "FAIL: ${dtb_rel} (see dtb-probe.log for missing bindings/headers)" | tee -a "${DTB_LOG}"
+              echo "FAIL: ${dtb_rel} (see dtb-probe.log)" | tee -a "${DTB_LOG}"
             fi
           done
 
