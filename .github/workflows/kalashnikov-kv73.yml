@@ -1,0 +1,274 @@
+name: Kalashnikov KV 7.3 Pre-Boot
+
+on:
+  workflow_dispatch:
+    inputs:
+      ts_num:
+        description: 'Milestone TS number (increment only on major breakthroughs)'
+        required: true
+        default: '1'
+      kernel_tag:
+        description: 'Target Linux 7.3 tag/branch from linux-stable'
+        required: true
+        default: 'v7.3.11'
+      mt6768_branch:
+        description: 'Source branch in mt6768-mainline/linux'
+        required: true
+        default: '6.18'
+      make_release:
+        description: 'Publish GitHub pre-release after successful build'
+        type: boolean
+        required: true
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-kv73:
+    name: Build Kalashnikov KV 7.3 (arm64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute sequential release version (v<total>)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TS_INPUT: ${{ github.event.inputs.ts_num }}
+        run: |
+          set -euo pipefail
+          TS_NUM="${TS_INPUT}"
+          if ! [[ "${TS_NUM}" =~ ^[0-9]+$ ]]; then
+            echo "Invalid ts_num: ${TS_NUM}"
+            exit 1
+          fi
+
+          EXISTING_TAGS="$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null || true)"
+          MAX_V=0
+          while IFS= read -r tag; do
+            if [[ "${tag}" =~ -v([0-9]+)$ ]]; then
+              NUM="${BASH_REMATCH[1]}"
+              if (( NUM > MAX_V )); then
+                MAX_V="${NUM}"
+              fi
+            fi
+          done <<< "${EXISTING_TAGS}"
+
+          VER_NUM=$((MAX_V + 1))
+          TAG_NAME="kalashnikov-ts${TS_NUM}-v${VER_NUM}"
+          REL_NAME="Kalashnikov KV 7.3 Pre-Boot TS ${TS_NUM} (v${VER_NUM})"
+          ART_NAME="kalashnikov-kv73-ts${TS_NUM}-v${VER_NUM}"
+
+          echo "TS_NUM=${TS_NUM}" >> "${GITHUB_ENV}"
+          echo "VER_NUM=${VER_NUM}" >> "${GITHUB_ENV}"
+          echo "TAG_NAME=${TAG_NAME}" >> "${GITHUB_ENV}"
+          echo "REL_NAME=${REL_NAME}" >> "${GITHUB_ENV}"
+          echo "ART_NAME=${ART_NAME}" >> "${GITHUB_ENV}"
+          echo "LOCALVER=-kalashnikov-kv73-ts${TS_NUM}-v${VER_NUM}" >> "${GITHUB_ENV}"
+
+          echo "Release Name : ${REL_NAME}"
+          echo "Release Tag  : ${TAG_NAME}"
+          echo "Artifact     : ${ART_NAME}"
+
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git jq \
+            kmod libelf-dev libncurses-dev libssl-dev lz4 python3 \
+            rsync tar unzip xz-utils zip zstd \
+            clang lld llvm gcc-aarch64-linux-gnu
+
+      - name: Fetch Linux 7.3 LTS and mt6768-mainline (6.18)
+        env:
+          KERNEL_TAG: ${{ github.event.inputs.kernel_tag }}
+          MT6768_BRANCH: ${{ github.event.inputs.mt6768_branch }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/work"
+          cd "${RUNNER_TEMP}/work"
+
+          echo "Cloning Linux ${KERNEL_TAG}..."
+          git clone --depth=1 -b "${KERNEL_TAG}" \
+            https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git \
+            linux-7.3
+
+          echo "Cloning mt6768-mainline/linux (${MT6768_BRANCH})..."
+          git clone --depth=1 -b "${MT6768_BRANCH}" \
+            https://github.com/mt6768-mainline/linux.git \
+            mt6768-6.18
+
+          echo "LINUX_DIR=${RUNNER_TEMP}/work/linux-7.3" >> "${GITHUB_ENV}"
+          echo "MT6768_DIR=${RUNNER_TEMP}/work/mt6768-6.18" >> "${GITHUB_ENV}"
+
+      - name: Generate MT6768/x6831 diff inventory and stage DTS
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/out"
+          REPORT="${RUNNER_TEMP}/out/mt6768-inventory.txt"
+
+          {
+            echo "=== Kalashnikov KV 7.3 Pre-Boot — MT6768 Inventory ==="
+            echo "Base Kernel : ${LINUX_DIR}"
+            echo "MT6768 Ref  : ${MT6768_DIR}"
+            echo ""
+            echo "--- DTS files matching mt6768 / x6831 / infinix in mt6768-6.18 ---"
+            find "${MT6768_DIR}/arch/arm64/boot/dts/mediatek" -maxdepth 2 -type f \
+              \( -iname "*mt6768*" -o -iname "*x6831*" -o -iname "*infinix*" \) | sort || true
+            echo ""
+            echo "--- Existing mt6768 DTS files in Linux 7.3 ---"
+            find "${LINUX_DIR}/arch/arm64/boot/dts/mediatek" -maxdepth 2 -type f \
+              \( -iname "*mt6768*" -o -iname "*x6831*" -o -iname "*infinix*" \) | sort || true
+            echo ""
+            echo "--- Driver files matching mt6768 / 6768 in mt6768-6.18 ---"
+            find "${MT6768_DIR}/drivers" -type f -iname "*6768*" | sort || true
+          } > "${REPORT}"
+
+          cat "${REPORT}"
+
+          # Stage mt6768/x6831 DTS files that do not yet exist in Linux 7.3
+          mkdir -p "${RUNNER_TEMP}/out/staged-dts"
+          while IFS= read -r f; do
+            REL="${f#${MT6768_DIR}/}"
+            if [[ ! -f "${LINUX_DIR}/${REL}" ]]; then
+              mkdir -p "$(dirname "${LINUX_DIR}/${REL}")"
+              cp -v "${f}" "${LINUX_DIR}/${REL}"
+              echo "${REL}" >> "${RUNNER_TEMP}/out/staged-dts-list.txt"
+            fi
+          done < <(find "${MT6768_DIR}/arch/arm64/boot/dts/mediatek" -maxdepth 2 -type f \
+            \( -iname "*mt6768*" -o -iname "*x6831*" -o -iname "*infinix*" \) | sort)
+
+          echo "Checking local staged DTS list:"
+          cat "${RUNNER_TEMP}/out/staged-dts-list.txt" 2>/dev/null || echo "(none newly copied)"
+
+      - name: Configure kernel (arm64 minimal pre-boot)
+        run: |
+          set -euo pipefail
+          cd "${LINUX_DIR}"
+          make O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 defconfig
+
+          # Apply Kalashnikov KV 7.3 minimal pre-boot & size options
+          ./scripts/config --file "${RUNNER_TEMP}/build/.config" \
+            --set-str CONFIG_LOCALVERSION "${LOCALVER}" \
+            --disable CONFIG_LOCALVERSION_AUTO \
+            --enable CONFIG_ARCH_MEDIATEK \
+            --enable CONFIG_CC_OPTIMIZE_FOR_SIZE \
+            --enable CONFIG_DEBUG_INFO_NONE \
+            --disable CONFIG_DEBUG_INFO_DWARF4 \
+            --disable CONFIG_DEBUG_INFO_DWARF5 \
+            --disable CONFIG_DEBUG_INFO_BTF \
+            --enable CONFIG_SERIAL_8250_MT6577 \
+            --enable CONFIG_PSTORE \
+            --enable CONFIG_PSTORE_CONSOLE \
+            --enable CONFIG_PSTORE_RAM \
+            --enable CONFIG_BLK_DEV_INITRD \
+            --enable CONFIG_USB_GADGET \
+            --enable CONFIG_TMPFS \
+            --enable CONFIG_DEVTMPFS \
+            --enable CONFIG_DEVTMPFS_MOUNT \
+            --enable CONFIG_FB_SIMPLE \
+            --enable CONFIG_DRM_SIMPLEDRM \
+            --enable CONFIG_SYSFB_SIMPLEFB
+
+          make O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 olddefconfig
+
+      - name: Build Image.gz and probe MT6768 DTBs
+        run: |
+          set -euo pipefail
+          cd "${LINUX_DIR}"
+          NPROC="$(nproc)"
+
+          echo "Building Image.gz with ${NPROC} threads..."
+          make -j"${NPROC}" O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 Image.gz
+
+          IMAGE_GZ="${RUNNER_TEMP}/build/arch/arm64/boot/Image.gz"
+          IMAGE_SIZE="$(stat -c%s "${IMAGE_GZ}")"
+          echo "Image.gz size: ${IMAGE_SIZE} bytes ($((IMAGE_SIZE / 1024)) KiB)"
+
+          # Warn if approaching boot_a 32 MiB limit (33,554,432 bytes)
+          if (( IMAGE_SIZE > 12582912 )); then
+            echo "::warning::Image.gz exceeds 12 MiB (${IMAGE_SIZE} bytes) — check boot_a 32 MiB total budget."
+          fi
+
+          # Probe MT6768 / x6831 DTS compilation without aborting Image.gz artifact upload
+          DTB_LOG="${RUNNER_TEMP}/out/dtb-probe.log"
+          : > "${DTB_LOG}"
+          mkdir -p "${RUNNER_TEMP}/out/dtbs"
+
+          shopt -s nullglob
+          DTS_TARGETS=(
+            arch/arm64/boot/dts/mediatek/mt6768*.dts
+            arch/arm64/boot/dts/mediatek/*x6831*.dts
+          )
+          for dts in "${DTS_TARGETS[@]}"; do
+            dtb_rel="${dts#arch/arm64/boot/dts/}"
+            dtb_rel="${dtb_rel%.dts}.dtb"
+            echo "=== Compiling ${dtb_rel} ===" | tee -a "${DTB_LOG}"
+            if make O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 "${dtb_rel}" >> "${DTB_LOG}" 2>&1; then
+              echo "OK: ${dtb_rel}" | tee -a "${DTB_LOG}"
+              cp "${RUNNER_TEMP}/build/arch/arm64/boot/dts/${dtb_rel}" "${RUNNER_TEMP}/out/dtbs/"
+            else
+              echo "FAIL: ${dtb_rel} (see dtb-probe.log for missing bindings/headers)" | tee -a "${DTB_LOG}"
+            fi
+          done
+
+      - name: Package build outputs
+        run: |
+          set -euo pipefail
+          OUT="${RUNNER_TEMP}/out"
+          PKG="${RUNNER_TEMP}/${ART_NAME}"
+          mkdir -p "${PKG}"
+
+          cp "${RUNNER_TEMP}/build/arch/arm64/boot/Image.gz" "${PKG}/Image.gz"
+          cp "${RUNNER_TEMP}/build/.config" "${PKG}/kernel.config"
+          cp "${OUT}/mt6768-inventory.txt" "${PKG}/mt6768-inventory.txt"
+          cp "${OUT}/dtb-probe.log" "${PKG}/dtb-probe.log"
+          cp -r "${OUT}/dtbs" "${PKG}/dtbs"
+
+          KERNEL_VER="$(make -s -C "${LINUX_DIR}" O="${RUNNER_TEMP}/build" ARCH=arm64 kernelrelease)"
+          IMAGE_SIZE="$(stat -c%s "${PKG}/Image.gz")"
+          {
+            echo "Release      : ${REL_NAME}"
+            echo "Tag          : ${TAG_NAME}"
+            echo "Kernel Ver   : ${KERNEL_VER}"
+            echo "Image.gz     : ${IMAGE_SIZE} bytes"
+            echo "boot_a Limit : 33554432 bytes (32.00 MiB)"
+            echo "Built At     : $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          } > "${PKG}/build-info.txt"
+
+          cd "${RUNNER_TEMP}"
+          tar -czf "${ART_NAME}.tar.gz" "${ART_NAME}"
+          ls -lh "${ART_NAME}.tar.gz"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ART_NAME }}
+          path: |
+            ${{ runner.temp }}/${{ env.ART_NAME }}.tar.gz
+            ${{ runner.temp }}/out/mt6768-inventory.txt
+            ${{ runner.temp }}/out/dtb-probe.log
+          retention-days: 14
+
+      - name: Publish GitHub Pre-Release
+        if: ${{ github.event.inputs.make_release == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          cat "${RUNNER_TEMP}/${ART_NAME}/build-info.txt" > "${NOTES_FILE}"
+          echo "" >> "${NOTES_FILE}"
+          echo "### DTB Probe Summary" >> "${NOTES_FILE}"
+          grep -E "^(OK:|FAIL:|===)" "${RUNNER_TEMP}/out/dtb-probe.log" >> "${NOTES_FILE}" || true
+
+          gh release create "${TAG_NAME}" \
+            "${RUNNER_TEMP}/${ART_NAME}.tar.gz" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${REL_NAME}" \
+            --notes-file "${NOTES_FILE}" \
+            --prerelease
