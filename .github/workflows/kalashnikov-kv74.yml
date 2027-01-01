@@ -11,6 +11,10 @@ on:
         description: 'Source branch in mt6768-mainline/linux'
         required: true
         default: 'cleanup'
+      defconfig_target:
+        description: 'Base defconfig in arch/arm64/configs (mt6768_android_defconfig, mt6768_defconfig, or defconfig)'
+        required: true
+        default: 'mt6768_android_defconfig'
       make_release:
         description: 'Publish GitHub pre-release after successful build'
         type: boolean
@@ -65,9 +69,9 @@ jobs:
           echo "ART_NAME=${ART_NAME}" >> "${GITHUB_ENV}"
           echo "LOCALVER=-kalashnikov-kv74-ts${TS_NUM}-v${VER_NUM}" >> "${GITHUB_ENV}"
 
-          echo "Release Name : ${REL_NAME}"
-          echo "Release Tag  : ${TAG_NAME}"
-          echo "Artifact     : ${ART_NAME}"
+          echo "Initial Release Name : ${REL_NAME}"
+          echo "Initial Release Tag  : ${TAG_NAME}"
+          echo "Initial Artifact     : ${ART_NAME}"
 
       - name: Install build dependencies
         run: |
@@ -144,11 +148,20 @@ jobs:
 
           cat "${REPORT}"
 
-      - name: Configure kernel using configs/kalashnikov_x6831.fragment
+      - name: Configure kernel using defconfig + configs/kalashnikov_x6831.fragment
+        env:
+          DEFCONFIG_TARGET: ${{ github.event.inputs.defconfig_target }}
         run: |
           set -euo pipefail
           cd "${LINUX_DIR}"
-          make O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 defconfig
+
+          if [[ ! -f "arch/arm64/configs/${DEFCONFIG_TARGET}" ]]; then
+            echo "::warning::${DEFCONFIG_TARGET} not found; falling back to defconfig"
+            DEFCONFIG_TARGET="defconfig"
+          fi
+
+          echo "Using base defconfig: ${DEFCONFIG_TARGET}"
+          make O="${RUNNER_TEMP}/build" ARCH=arm64 LLVM=1 LLVM_IAS=1 "${DEFCONFIG_TARGET}"
 
           if [[ -f "${GITHUB_WORKSPACE}/configs/kalashnikov_x6831.fragment" ]]; then
             echo "Merging configs/kalashnikov_x6831.fragment..."
@@ -241,21 +254,39 @@ jobs:
             ${{ runner.temp }}/out/dtb-probe.log
           retention-days: 14
 
-      - name: Publish GitHub Pre-Release
+      - name: Publish GitHub Pre-Release (race-safe tag check)
         if: ${{ github.event.inputs.make_release == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+
+          # Re-check latest releases right before publishing to avoid tag collisions
+          EXISTING_TAGS="$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 100 --json tagName --jq '.[].tagName' 2>/dev/null || true)"
+          MAX_V=0
+          while IFS= read -r tag; do
+            if [[ "${tag}" =~ -v([0-9]+)$ ]]; then
+              NUM="${BASH_REMATCH[1]}"
+              if (( NUM > MAX_V )); then
+                MAX_V="${NUM}"
+              fi
+            fi
+          done <<< "${EXISTING_TAGS}"
+
+          FINAL_V=$((MAX_V + 1))
+          FINAL_TAG="kalashnikov-ts${TS_NUM}-v${FINAL_V}"
+          FINAL_NAME="Kalashnikov KV 7.4 Pre-Boot TS ${TS_NUM} (v${FINAL_V})"
+          echo "Publishing ${FINAL_NAME} (${FINAL_TAG})..."
+
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
           cat "${RUNNER_TEMP}/${ART_NAME}/build-info.txt" > "${NOTES_FILE}"
           echo "" >> "${NOTES_FILE}"
           echo "### DTB Probe Summary" >> "${NOTES_FILE}"
           grep -E "^(OK:|FAIL:|===)" "${RUNNER_TEMP}/out/dtb-probe.log" >> "${NOTES_FILE}" || true
 
-          gh release create "${TAG_NAME}" \
+          gh release create "${FINAL_TAG}" \
             "${RUNNER_TEMP}/${ART_NAME}.tar.gz" \
             --repo "${GITHUB_REPOSITORY}" \
-            --title "${REL_NAME}" \
+            --title "${FINAL_NAME}" \
             --notes-file "${NOTES_FILE}" \
             --prerelease
